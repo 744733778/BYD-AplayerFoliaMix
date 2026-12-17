@@ -46,6 +46,9 @@ object PrefKeys {
     /** 强制按拼音排序 */
     const val FORCE_SORT = "force_sort"
 
+    /** 额外加入媒体库的音乐文件夹（多行） */
+    const val EXTRA_MUSIC_FOLDERS = "extra_music_folders"
+
     /** 歌曲排序顺序 */
     const val SONG_SORT_ORDER = "song_sort_order"
 

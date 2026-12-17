@@ -3,6 +3,7 @@ package remix.myplayer.request.qq
 import android.content.Context
 import android.util.Base64
 import dagger.hilt.android.qualifiers.ApplicationContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -11,6 +12,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import remix.myplayer.lyric.LrcParser
 import remix.myplayer.lyric.decrypt.QrcDecrypt.qrcDecrypt
+import timber.log.Timber
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -113,9 +115,78 @@ class QQClient @Inject constructor(
   }
 
   /**
-   * 搜索歌曲
+   * 搜索歌曲。
+   *
+   * 原来走 musicu.fcg 的 DoSearchForQQMusicLite，2026-12 起上游改为返回 req.code=2001
+   * （匿名搜索被限流/拒绝），导致 QQ 歌词搜索整体失效。参考 folia 安卓桥的做法，
+   * 改走无需登录的 c.y.qq.com/soso/fcgi-bin/client_search_cp；失败时保留旧接口兜底。
    */
   fun searchSongList(keyword: String): List<QQSong> {
+    val fromWeb = runCatching { searchSongListViaWeb(keyword) }
+      .onFailure { Timber.v(it, "QQ search via client_search_cp failed") }
+      .getOrDefault(emptyList())
+    if (fromWeb.isNotEmpty()) return fromWeb
+
+    // 旧接口兜底（部分环境 musicu.fcg 仍可用）
+    return runCatching { searchSongListViaMusicu(keyword) }
+      .onFailure { Timber.v(it, "QQ search via musicu.fcg failed") }
+      .getOrDefault(emptyList())
+  }
+
+  /** 现行可用：c.y.qq.com 搜索，无需登录，返回 data.song.list。 */
+  private fun searchSongListViaWeb(keyword: String): List<QQSong> {
+    val url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp".toHttpUrl().newBuilder()
+      .addQueryParameter("format", "json")
+      .addQueryParameter("p", "1")
+      .addQueryParameter("n", "20")
+      .addQueryParameter("w", keyword)
+      .addQueryParameter("cr", "1")
+      .addQueryParameter("aggr", "0")
+      .addQueryParameter("lossless", "1")
+      .addQueryParameter("new_json", "1")
+      .build()
+    val req = Request.Builder()
+      .url(url)
+      .header("User-Agent", "okhttp/3.14.9")
+      .header("Referer", "https://y.qq.com/")
+      .header("Cookie", "tmeLoginType=-1;")
+      .build()
+    okHttpClient.newCall(req).execute().use { resp ->
+      if (!resp.isSuccessful) throw IllegalStateException("QQ search HTTP ${resp.code}")
+      val obj = JSONObject(resp.body?.string() ?: "{}")
+      if (obj.optInt("code") != 0) {
+        throw IllegalStateException("QQ search code=${obj.optInt("code")}")
+      }
+      val list = obj.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list")
+        ?: return emptyList()
+      val result = ArrayList<QQSong>()
+      for (i in 0 until list.length()) {
+        val item = list.optJSONObject(i) ?: continue
+        val singers = item.optJSONArray("singer") ?: JSONArray()
+        val artists = (0 until singers.length()).mapNotNull {
+          singers.optJSONObject(it)?.optString("name")?.takeIf { n -> n.isNotEmpty() }
+        }
+        val title = item.optString("title").ifEmpty { item.optString("name") }
+        result.add(
+          QQSong(
+            id = item.optLong("id"),
+            mid = item.optString("mid"),
+            title = title,
+            subtitle = item.optString("subtitle"),
+            artist = artists,
+            album = item.optJSONObject("album")?.optString("name") ?: "",
+            // client_search_cp 的 interval 单位是秒
+            duration = item.optLong("interval") * 1000,
+            language = item.optInt("language")
+          )
+        )
+      }
+      return result
+    }
+  }
+
+  /** 旧接口兜底：musicu.fcg DoSearchForQQMusicLite。 */
+  private fun searchSongListViaMusicu(keyword: String): List<QQSong> {
     val searchId = Random.nextLong(1, 21) * 18014398509481984L +
         Random.nextLong(0, 4194305) * 4294967296L +
         (System.currentTimeMillis() % 86400000)

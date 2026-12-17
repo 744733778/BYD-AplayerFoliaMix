@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import remix.myplayer.R
 import remix.myplayer.data.db.room.entity.PlayList
@@ -26,7 +27,9 @@ import remix.myplayer.data.model.misc.LyricOrder
 import remix.myplayer.data.prefs.LyricPrefs
 import remix.myplayer.data.prefs.SettingPrefs
 import remix.myplayer.helper.ShakeDetector
+import remix.myplayer.lyric.LyricExporter
 import remix.myplayer.lyric.LyricManager
+import remix.myplayer.lyric.LyricSearcher
 import remix.myplayer.lyric.LyricManager.Companion.ACTION_LYRIC
 import remix.myplayer.lyric.LyricManager.Companion.CHANGE_LYRIC
 import remix.myplayer.lyric.LyricManager.Companion.EXTRA_LYRIC
@@ -58,6 +61,7 @@ class SettingViewModel @Inject constructor(
   private val coverThemeExtractor: CoverThemeExtractor,
   val lyricManager: LyricManager,
   val manualSearcher: LyricManualSearcher,
+  private val lyricSearcher: LyricSearcher,
 ) : ViewModel() {
 
   @Inject
@@ -81,6 +85,7 @@ class SettingViewModel @Inject constructor(
       scanSize = settingPrefs.scanSize,
       lockScreen = settingPrefs.lockScreen,
       manualScanFolder = settingPrefs.manualScanFolder,
+      extraMusicFolders = settingPrefs.extraMusicFolders,
       blacklist = settingPrefs.blacklist,
       deleteIds = settingPrefs.deleteIds,
       language = settingPrefs.language,
@@ -196,6 +201,12 @@ class SettingViewModel @Inject constructor(
   fun setManualScanFolder(path: String) {
     settingPrefs.manualScanFolder = path
     _settingsState.update { it.copy(common = it.common.copy(manualScanFolder = path)) }
+  }
+
+  /** 额外加入媒体库的音乐文件夹：只记录路径，扫描动作由界面侧调用 MediaScanner 完成 */
+  fun setExtraMusicFolders(paths: Set<String>) {
+    settingPrefs.extraMusicFolders = paths
+    _settingsState.update { it.copy(common = it.common.copy(extraMusicFolders = paths)) }
   }
 
   fun setBlacklist(values: Set<String>) {
@@ -598,6 +609,24 @@ class SettingViewModel @Inject constructor(
       }
     )
   }
+
+  /**
+   * 用缓存歌词完全替换歌曲目录里已有的 .lrc（设置 → 读写权限 → 替换原歌词）。
+   * 需要「所有文件访问」；没有权限时写入会失败并计入 failed。
+   */
+  suspend fun replaceLyrics(): LyricExporter.ReplaceSummary = withContext(Dispatchers.IO) {
+    val songs = runCatching { songRepo.allSongs() }.getOrDefault(emptyList())
+    LyricExporter.replaceAll(context, songs) { song -> lyricSearcher.getCachedOrNull(song) }
+  }
+
+  /**
+   * 把应用内已匹配的歌词导出到指定文件夹（文件名与歌曲文件同名）。
+   */
+  suspend fun exportLyricsTo(): LyricExporter.ExportSummary =
+    withContext(Dispatchers.IO) {
+      val songs = runCatching { songRepo.allSongs() }.getOrDefault(emptyList())
+      LyricExporter.exportTo(context, songs) { song -> lyricSearcher.getCachedOrNull(song) }
+    }
 
   fun clearCache(context: Context, andThen: () -> Unit = {}) {
     viewModelScope.launch(Dispatchers.IO) {

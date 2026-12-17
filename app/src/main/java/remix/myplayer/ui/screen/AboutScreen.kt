@@ -307,7 +307,11 @@ private fun AboutItem(
 }
 
 private fun openUrl(context: Context, url: String) {
-  Util.startActivitySafely(context, Intent(Intent.ACTION_VIEW, url.toUri()))
+  // 上游修复：车机无默认浏览器时直接 ACTION_VIEW 会抛异常，chooser 更稳妥。
+  Util.startActivitySafely(
+    context,
+    Intent.createChooser(Intent(Intent.ACTION_VIEW, url.toUri()), null)
+  )
 }
 
 private fun rateApp(context: Context) {

@@ -141,6 +141,9 @@ fun LyricMatchScreen() {
   }
 
   fun apply() {
+    // 防连点：多次尝试时只让最后一次点击的结果落地，避免两个请求乱序返回、
+    // 先点的慢响应把后点的正确结果覆盖掉
+    if (applying) return
     val c = selected ?: return
     applying = true
     scope.launch {
@@ -150,6 +153,8 @@ fun LyricMatchScreen() {
           .getOrNull()
       }
       if (ok != null) {
+        // 只写应用内持久缓存：日常「应用」不改动 Music 里的原歌词，
+        // 需要覆盖原文件请到 设置 → 读写权限 → 替换原歌词
         lyricManager.applyManualLyrics(song, ok.first)
         // 同步匹配对应封面：优先用所选候选自带封面，否则按歌曲信息回退搜索
         val coverUrl = runCatching {

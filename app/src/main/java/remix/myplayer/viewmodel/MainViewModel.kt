@@ -5,34 +5,21 @@ import androidx.compose.foundation.gestures.AnchoredDraggableState
 import androidx.compose.runtime.Stable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.work.WorkInfo
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import remix.myplayer.BuildConfig
-import remix.myplayer.R
 import remix.myplayer.data.model.audio.APlayerModel
-import remix.myplayer.data.model.github.Release
 import remix.myplayer.data.prefs.LyricPrefs
-import remix.myplayer.misc.update.DownloadWorker
-import remix.myplayer.misc.update.InAppUpdater
-import remix.myplayer.ui.dialog.DialogState
-import remix.myplayer.ui.dialog.runWithLoadingResult
-import remix.myplayer.ui.nav.MessageNotifier
 import remix.myplayer.util.Util
 import remix.myplayer.util.ext.updateIf
-import timber.log.Timber
 import javax.inject.Inject
 
 @HiltViewModel
 class MainViewModel @Inject constructor(
   @param:ApplicationContext private val context: Context,
-  private val inAppUpdater: InAppUpdater,
   val lyricPrefs: LyricPrefs
 ) : ViewModel() {
 
@@ -48,78 +35,6 @@ class MainViewModel @Inject constructor(
    * 避免持久化界面状态时被误写成 none。
    */
   val onLyricScreen = MutableStateFlow(false)
-
-  private val _inAppUpdateState = MutableStateFlow(InAppUpdateState())
-  val inAppUpdateState = _inAppUpdateState.asStateFlow()
-
-  private var inAppUpdateChecked = false
-
-  fun checkInAppUpdate(force: Boolean = false) {
-    if (!BuildConfig.ENABLE_UPDATE) {
-      return
-    }
-    if (inAppUpdateChecked && !force) {
-      return
-    }
-    inAppUpdater.cancelDownloadWorker()
-    inAppUpdateChecked = true
-    viewModelScope.launch {
-      val release = inAppUpdater.checkUpdate(force)
-      Timber.v("checkInAppUpdate release: $release")
-      showInAppUpdateDialog(release ?: return@launch)
-    }
-  }
-
-  fun startDownload(context: Context, release: Release) {
-    if (!BuildConfig.ENABLE_UPDATE) {
-      return
-    }
-    viewModelScope.launch {
-
-      suspend fun awaitWorkerAndGetPath(): String? {
-        return inAppUpdater
-          .startDownloadWorker(release)
-          .onEach {
-            Timber.v("DownloadWorker, state: ${it?.state}")
-          }
-          .first { info ->
-            info?.state == WorkInfo.State.SUCCEEDED
-          }?.outputData?.getString(DownloadWorker.EXTRA_FILE_PATH)
-      }
-
-      MessageNotifier.show(R.string.downloading)
-
-      val path = if (release.isForceUpdate()) {
-        runWithLoadingResult(false, context.getString(R.string.updating)) {
-          awaitWorkerAndGetPath()
-        }
-      } else {
-        awaitWorkerAndGetPath()
-      }
-
-      if (path.isNullOrEmpty()) {
-        return@launch
-      }
-      Util.installApk(context, path)
-    }
-  }
-
-  fun showInAppUpdateDialog(release: Release) {
-    _inAppUpdateState.updateIf(
-      condition = { !_inAppUpdateState.value.dialogState.isOpen },
-      transform = {
-        it.dialogState.show()
-        it.copy(release = release)
-      })
-  }
-
-  fun ignoreForever() {
-    inAppUpdater.ignoreForever()
-  }
-
-  fun ignoreCurrentVersion(release: Release) {
-    inAppUpdater.ignoreVersion(inAppUpdater.getOnlineVersionCode(release))
-  }
 
   private val _multiSelectState = MutableStateFlow(MultiSelectState())
   val multiSelectState = _multiSelectState.asStateFlow()
@@ -215,11 +130,5 @@ data class MultiSelectState(
     Search
   }
 }
-
-@Stable
-data class InAppUpdateState(
-  val dialogState: DialogState = DialogState(),
-  val release: Release? = null
-)
 
 enum class PlayingScreenValue { Hidden, Expanded }

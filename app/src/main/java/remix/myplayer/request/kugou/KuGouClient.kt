@@ -124,14 +124,28 @@ class KuGouClient @Inject constructor(
       "lrctxt" to "1",
       "man" to "no"
     )
-    val resp = kgRequest(
-      "https://lyrics.kugou.com/v1/search",
-      params,
-      module = "Lyric",
-      method = "GET",
-      data = null,
-      headers = emptyMap()
-    )
+    // 2026-12：/v1/search 偶发返回空 body，改先试官方稳定路径 /search（无 /v1 前缀），
+    // 失败或空结果再回退 /v1/search。两者参数与返回结构一致。
+    val resp = runCatching {
+      val r = kgRequest(
+        "https://lyrics.kugou.com/search",
+        params,
+        module = "Lyric",
+        method = "GET",
+        data = null,
+        headers = emptyMap()
+      )
+      if (r.optJSONArray("candidates")?.length() ?: 0 > 0) r else null
+    }.getOrNull() ?: runCatching {
+      kgRequest(
+        "https://lyrics.kugou.com/v1/search",
+        params,
+        module = "Lyric",
+        method = "GET",
+        data = null,
+        headers = emptyMap()
+      )
+    }.getOrDefault(JSONObject())
     val candidates = resp.optJSONArray("candidates") ?: JSONArray()
     val list = ArrayList<KugouLyricCandidate>()
     for (i in 0 until candidates.length()) {

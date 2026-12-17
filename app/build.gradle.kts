@@ -141,15 +141,12 @@ android {
                 "BUGLY_APP_ID",
                 "\"${properties.getProperty("BUGLY_APP_ID")}\""
             )
-            buildConfigField("boolean", "ENABLE_UPDATE", "true")
         }
         create("foss") {
             dimension = "distribution"
-            buildConfigField("boolean", "ENABLE_UPDATE", "false")
         }
         create("google") {
             dimension = "distribution"
-            buildConfigField("boolean", "ENABLE_UPDATE", "false")
         }
     }
 
@@ -277,7 +274,6 @@ dependencies {
     implementation(libs.androidx.hilt.navi.compose)
     implementation(libs.reorderable)
     implementation(libs.kotlinx.serialization)
-    implementation(libs.androidx.work.runtime.ktx)
 
     implementation(libs.hilt.android)
     ksp(libs.hilt.android.compiler)

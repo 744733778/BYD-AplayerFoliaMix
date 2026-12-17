@@ -503,8 +503,11 @@ class LyricManager @Inject constructor(
   /**
    * 应用手动选择/跨平台搜索到的歌词：写入持久缓存、刷新内存，并通知播放页重载。
    * 携带 [EXTRA_LYRIC_MANUAL] 标记，播放页收到后不清缓存（直接命中持久缓存）。
+   *
+   * @param notify 是否由本方法弹「已应用」提示；调用方要给出更具体的结果（例如同时写回 .lrc）
+   *   时传 false，避免两条提示互相顶掉。
    */
-  fun applyManualLyrics(song: Song, lines: List<LyricLine>) {
+  fun applyManualLyrics(song: Song, lines: List<LyricLine>, notify: Boolean = true) {
     launch(Dispatchers.IO) {
       lyricSearcher.saveManualLyrics(song, lines)
       val merged = LrcParser.mergeTranslations(lines, lyricPrefs.translationEnabled)
@@ -518,7 +521,9 @@ class LyricManager @Inject constructor(
           .putExtra(EXTRA_LYRIC, CHANGE_LYRIC)
           .putExtra(EXTRA_LYRIC_MANUAL, true)
       )
-      MessageNotifier.show(R.string.lyric_applied)
+      if (notify) {
+        MessageNotifier.show(R.string.lyric_applied)
+      }
     }
   }
 

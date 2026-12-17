@@ -1,5 +1,6 @@
 package remix.myplayer.ui.screen
 
+import android.media.AudioManager
 import android.media.audiofx.AudioEffect
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -24,6 +25,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -82,21 +84,29 @@ fun EQScreen(backStackEntry: NavBackStackEntry) {
   BackHandler { exitEq() }
 
   val sessionId = MusicServiceRemote.getAudioSessionId()
-  if (sessionId == AudioEffect.ERROR_BAD_VALUE || sessionId == null) {
-    MessageNotifier.show(R.string.no_audio_ID)
-    nav.popBackStack()
-    return
+  // 上游修复 #438：音效由播放会话持有；页面只请求初始化，离开页面时不释放。
+  // 用 LaunchedEffect 避免重组时重复 init，同时补上 AUDIO_SESSION_ID_GENERATE 校验。
+  var initialized by remember(context, sessionId) { mutableStateOf(false) }
+  LaunchedEffect(context, sessionId) {
+    val errorMessage = when {
+      sessionId == null || sessionId == AudioEffect.ERROR_BAD_VALUE ||
+          sessionId == AudioManager.AUDIO_SESSION_ID_GENERATE -> R.string.no_audio_ID
+      !EQHelper.init(context, sessionId, true) -> R.string.eq_initial_failed
+      else -> null
+    }
+    if (errorMessage != null) {
+      MessageNotifier.show(errorMessage)
+      nav.popBackStack()
+    } else {
+      initialized = true
+    }
   }
-
-  // 初始化两次
-  if (!EQHelper.init(context, sessionId, true)) {
-    MessageNotifier.show(R.string.eq_initial_failed)
-    nav.popBackStack()
+  if (!initialized) {
     return
   }
 
   // UI状态
-  var enableEq by remember { mutableStateOf(EQHelper.enable) }
+  var enableEq by remember(sessionId) { mutableStateOf(EQHelper.enable) }
   val bandNumber = EQHelper.bandNumber.toInt()
   val minLevel = EQHelper.minLevel
   val maxLevel = EQHelper.maxLevel
@@ -108,7 +118,7 @@ fun EQScreen(backStackEntry: NavBackStackEntry) {
   val maxLevelText = decimalFormat.format(maxLevel / 100)
 
   // 频段滑条的当前值
-  val bandProgress = remember(bandNumber, minLevel) {
+  val bandProgress = remember(sessionId, bandNumber, minLevel) {
     mutableStateListOf<Float>().apply {
       repeat(bandNumber) { i ->
         add((EQHelper.getBandLevel(i) - minLevel).toFloat())
@@ -116,7 +126,7 @@ fun EQScreen(backStackEntry: NavBackStackEntry) {
     }
   }
 
-  var bassStrength by remember { mutableFloatStateOf(EQHelper.bassBoostStrength.toFloat()) }
+  var bassStrength by remember(sessionId) { mutableFloatStateOf(EQHelper.bassBoostStrength.toFloat()) }
 
   // 当前选中的预设 id（稳定值，跨打开保持高亮）；手动拖动滑条后变为“自定义”
   var selectedPreset by remember { mutableStateOf(EQHelper.getEqPresetId()) }

@@ -13,7 +13,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import remix.myplayer.request.kugou.KuGouClient
 import remix.myplayer.request.netease.NetEaseClient
-import remix.myplayer.request.network.GithubApi
 import remix.myplayer.request.network.LastFMApi
 import remix.myplayer.request.network.OkHttpHelper
 import remix.myplayer.request.qq.QQClient
@@ -32,17 +31,6 @@ object NetworkModule {
   @Singleton
   fun provideOkHttpClient(): OkHttpClient {
     return OkHttpHelper.okHttpClient!!
-  }
-
-  @Provides
-  @Singleton
-  fun provideGithubApi(okHttpClient: OkHttpClient): GithubApi {
-    return Retrofit.Builder()
-      .baseUrl(GithubApi.BASE_URL)
-      .client(okHttpClient)
-      .addConverterFactory(json.asConverterFactory(jsonContentType))
-      .build()
-      .create(GithubApi::class.java)
   }
 
   @Provides

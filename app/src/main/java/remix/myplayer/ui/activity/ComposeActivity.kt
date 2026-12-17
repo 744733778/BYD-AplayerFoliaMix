@@ -23,7 +23,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import remix.myplayer.BuildConfig
 import remix.myplayer.ui.activity.base.BaseMusicActivity
 import remix.myplayer.ui.nav.AppNav
 import remix.myplayer.ui.nav.LocalNavController
@@ -84,11 +83,6 @@ class ComposeActivity : BaseMusicActivity() {
       }
     }
 
-    if (BuildConfig.FLAVOR == "normal") {
-      lifecycleScope.launch {
-        mainViewModel.checkInAppUpdate()
-      }
-    }
   }
 
   override fun onDestroy() {

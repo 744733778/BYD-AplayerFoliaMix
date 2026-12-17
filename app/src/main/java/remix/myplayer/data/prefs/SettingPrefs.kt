@@ -107,6 +107,11 @@ class SettingPrefs @Inject constructor(
   var playlistMode by PrefsDelegate(sp, PrefKeys.Setting.MODE_FOR_PLAYLIST, GRID_MODE)
 
   var manualScanFolder by PrefsDelegate(sp, PrefKeys.Setting.MANUAL_SCAN_FOLDER, "")
+  var extraMusicFolders by PrefsDelegate(
+    sp,
+    PrefKeys.Setting.EXTRA_MUSIC_FOLDERS,
+    emptySet<String>()
+  )
   var deleteIds by PrefsDelegate(sp, PrefKeys.Setting.BLACKLIST_SONG, emptySet<String>())
   var blacklist by PrefsDelegate(sp, PrefKeys.Setting.BLACKLIST, emptySet<String>())
   var deleteSource by PrefsDelegate(sp, PrefKeys.Setting.DELETE_SOURCE, false)

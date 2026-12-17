@@ -140,6 +140,8 @@ object EQHelper {
   //  var systemSessionOpen = false
 //  var builtIdSessionOpen = false
   var builtEqualizerInit = false
+  // 上游修复 #438：记录均衡器绑定的会话，避免重进页面时重复初始化导致音效丢失。
+  private var equalizerAudioSessionId: Int = AudioManager.AUDIO_SESSION_ID_GENERATE
   private var currentAudioSessionId: Int = AudioManager.AUDIO_SESSION_ID_GENERATE
 
   val isBassBoostEnabled: Boolean
@@ -150,11 +152,13 @@ object EQHelper {
     set(strength) {
       settingPrefs.bassBoostStrength = strength
       if (isBassBoostEnabled) {
-        tryRun({
+        runCatching {
           bassBoost?.setStrength(strength.toShort())
-        }, {
+        }.onFailure { e ->
+          if (e !is Exception) throw e
+          Timber.w(e)
           releaseBassBoost()
-        })
+        }
       }
     }
 
@@ -184,6 +188,10 @@ object EQHelper {
 
     //是否启用音效设置
     enable = settingPrefs.enableEq
+    // 上游修复 #438：页面重新进入时复用播放会话持有的音效，避免重复初始化。
+    if (builtEqualizerInit && equalizer != null && equalizerAudioSessionId == sessionId) {
+      return true
+    }
     // 不需要初始化
     if (!enable && !force) {
       builtEqualizerInit = false
@@ -192,13 +200,11 @@ object EQHelper {
 
     Timber.v("init start")
 
-    tryRun({
+    runCatching {
       releaseEqualizer()
       equalizer = Equalizer(0, sessionId)
       equalizer?.also { equalizer ->
-        equalizer.enabled = enable
-
-        //得到当前Equalizer引擎所支持的控制频率的标签数目。
+        // 得到当前Equalizer引擎所支持的控制频率的标签数目。
         bandNumber = equalizer.numberOfBands
 
         //最小范围
@@ -206,25 +212,44 @@ object EQHelper {
         //最大范围
         maxLevel = equalizer.bandLevelRange[1]
 
-        //得到当前Equalizer引擎所支持的控制频率的标签数目。
-        bandNumber = equalizer.numberOfBands
-
-        //得到之前存储的每个频率的db值
+        // 上游修复 #438：新实例必须恢复频段参数，不能只恢复开关和 UI 缓存。
         bandLevels.clear()
         for (i in 0 until bandNumber) {
           var bandLevel by settingPrefs.sp.delegate("band$i", 0)
           bandLevels.add(bandLevel.toShort())
+          equalizer.setBandLevel(i.toShort(), if (enable) bandLevel.toShort() else 0)
         }
+        equalizer.enabled = enable
 
         Timber.v("init finish")
 
+        equalizerAudioSessionId = sessionId
         builtEqualizerInit = true
       }
-    }, {
-      equalizer = null
-      builtEqualizerInit = false
+    }.onFailure { e ->
+      if (e !is Exception) throw e
+      Timber.w(e)
+      releaseEqualizer()
       Timber.v("init failed")
-    })
+    }
+
+    // 上游修复 #438：低音增强随均衡器一起初始化并恢复强度。
+    if (builtEqualizerInit) {
+      runCatching {
+        releaseBassBoost()
+        bassBoost = BassBoost(0, sessionId)
+        bassBoost?.also { bb ->
+          bb.enabled = enable && bb.strengthSupported
+          if (bb.enabled) {
+            bb.setStrength(bassBoostStrength.toShort())
+          }
+        }
+      }.onFailure { e ->
+        if (e !is Exception) throw e
+        Timber.w(e)
+        releaseBassBoost()
+      }
+    }
 
     return builtEqualizerInit
   }
@@ -239,45 +264,8 @@ object EQHelper {
     if (isSystemEqualizerAvailable(context)) {
       openSystemAudioEffectSession(context, audioSessionId)
     } else {
-      Timber.v("open built-in")
-      //是否启用音效设置
-      enable = settingPrefs.enableEq
-      if (!enable) {
-        return
-      }
-      tryRun({
-        //EQ
-        equalizer?.release()
-
-        equalizer = Equalizer(0, audioSessionId)
-        equalizer?.also { equalizer ->
-          equalizer.enabled = enable
-
-          //得到之前存储的每个频率的db值
-          for (i in 0 until bandNumber) {
-            if (enable) {
-              equalizer.setBandLevel(i.toShort(), bandLevels[i])
-            }
-          }
-        }
-      }, {
-        releaseEqualizer()
-      })
-
-      tryRun({
-        //低音增强
-        bassBoost?.release()
-        bassBoost = BassBoost(0, audioSessionId)
-        bassBoost?.also { bassBoost ->
-          bassBoost.enabled = enable && bassBoost.strengthSupported
-          if (bassBoost.enabled) {
-            bassBoost.setStrength(bassBoostStrength.toShort())
-          }
-        }
-      }, {
-        releaseBassBoost()
-      })
-
+      // 上游修复 #438：统一走 init，避免 open 里重复创建均衡器/低音增强。
+      init(context, audioSessionId)
 
       //环绕声
 //      virtualizer?.enabled = false
@@ -306,17 +294,19 @@ object EQHelper {
       return
     }
 
-    tryRun({
+    runCatching {
       releaseEqualizer()
-    }, {
+    }.onFailure { e ->
+      if (e !is Exception) throw e
+      Timber.w(e)
+    }
 
-    })
-
-    tryRun({
+    runCatching {
       releaseBassBoost()
-    }, {
-
-    })
+    }.onFailure { e ->
+      if (e !is Exception) throw e
+      Timber.w(e)
+    }
 
     closeSystemAudioEffectSession(context, audioSessionId)
   }
@@ -334,7 +324,7 @@ object EQHelper {
     }
 
     Timber.v("updateAudioSession, from: $currentAudioSessionId to: $audioSessionId")
-    init(context, audioSessionId)
+    // 上游修复 #438：open 内部会调用 init，这里不再单独 init 以免重复初始化。
     open(context, audioSessionId)
     currentAudioSessionId = audioSessionId
   }
@@ -354,11 +344,13 @@ object EQHelper {
   }
 
   fun setBandLevel(band: Int, level: Int) {
-    tryRun({
+    runCatching {
       equalizer?.setBandLevel(band.toShort(), level.toShort())
-    }, {
+    }.onFailure { e ->
+      if (e !is Exception) throw e
+      Timber.w(e)
       releaseEqualizer()
-    })
+    }
     bandLevels[band] = level.toShort()
     var bandLevel by settingPrefs.sp.delegate("band${band}", 0)
     bandLevel = level
@@ -368,22 +360,26 @@ object EQHelper {
     this.enable = enable
     settingPrefs.enableEq = enable
 
-    tryRun({
+    runCatching {
       equalizer?.enabled = enable
       for (band in 0 until bandNumber) {
         val bandLevel = if (enable) getBandLevel(band) else 0
         equalizer?.setBandLevel(band.toShort(), bandLevel)
       }
-    }, {
+    }.onFailure { e ->
+      if (e !is Exception) throw e
+      Timber.w(e)
       releaseEqualizer()
-    })
+    }
 
-    tryRun({
+    runCatching {
       bassBoost?.enabled = isBassBoostEnabled
       bassBoost?.setStrength(if (isBassBoostEnabled) bassBoostStrength.toShort() else 0)
-    }, {
+    }.onFailure { e ->
+      if (e !is Exception) throw e
+      Timber.w(e)
       releaseBassBoost()
-    })
+    }
 
 //    try {
 //      virtualizer?.enabled = isVirtualizerEnabled
@@ -395,13 +391,21 @@ object EQHelper {
   }
 
   private fun releaseBassBoost() {
-    bassBoost?.release()
-    bassBoost = null
+    try {
+      bassBoost?.release()
+    } finally {
+      bassBoost = null
+    }
   }
 
   private fun releaseEqualizer() {
-    equalizer?.release()
-    equalizer = null
+    try {
+      equalizer?.release()
+    } finally {
+      equalizer = null
+      builtEqualizerInit = false
+      equalizerAudioSessionId = AudioManager.AUDIO_SESSION_ID_GENERATE
+    }
   }
 
   fun reset() {
@@ -459,16 +463,6 @@ object EQHelper {
     return sessionId != AudioEffect.ERROR_BAD_VALUE &&
       sessionId != AudioManager.AUDIO_SESSION_ID_GENERATE
   }
-
-  private fun tryRun(block: () -> Unit, error: () -> Unit) {
-    try {
-      block()
-    } catch (e: Exception) {
-      Timber.w(e)
-      error()
-    }
-  }
-
 
   const val REQUEST_EQ = 0
 

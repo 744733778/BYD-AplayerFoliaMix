@@ -10,13 +10,22 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import remix.myplayer.BuildConfig
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import remix.myplayer.R
 import remix.myplayer.helper.EQHelper
+import remix.myplayer.lyric.LyricFileWriter
 import remix.myplayer.ui.nav.LocalNavController
 import remix.myplayer.ui.nav.RouteAbout
 import remix.myplayer.ui.nav.RouteEq
@@ -49,6 +58,10 @@ import remix.myplayer.ui.screen.setting.logic.lyric.TranslationLogic
 import remix.myplayer.ui.screen.setting.logic.notification.ClassicNotifyLogic
 import remix.myplayer.ui.screen.setting.logic.notification.NotifyBackgroundLogic
 import remix.myplayer.ui.screen.setting.logic.other.ClearCacheLogic
+import remix.myplayer.ui.screen.setting.logic.storage.ExtraMusicFolderLogic
+import remix.myplayer.ui.screen.setting.logic.storage.ExportLyricLogic
+import remix.myplayer.ui.screen.setting.logic.storage.ReplaceLyricLogic
+import remix.myplayer.ui.screen.setting.logic.storage.StoragePermissionLogic
 import remix.myplayer.ui.screen.setting.logic.play.AutoPlayLogic
 import remix.myplayer.ui.screen.setting.logic.play.DecoderModeLogic
 import remix.myplayer.ui.screen.setting.logic.play.IgnoreAudioFocusLogic
@@ -62,7 +75,6 @@ import remix.myplayer.ui.screen.setting.logic.playingscreen.PlayingScreenBackgro
 import remix.myplayer.ui.screen.setting.logic.playingscreen.PlayingScreenBottomLogic
 import remix.myplayer.ui.theme.LocalTheme
 import remix.myplayer.ui.widget.common.CommonAppBar
-import remix.myplayer.viewmodel.mainViewModel
 
 @Composable
 fun SettingScreen() {
@@ -112,6 +124,7 @@ fun SettingDetailScreen(categoryKey: String) {
           SettingCategory.PlayingScreen -> PlayingScreenPreferenceItems()
           SettingCategory.Cover -> CoverPreferenceItems()
           SettingCategory.Lyric -> LyricPreferenceItems()
+          SettingCategory.Storage -> StoragePreferenceItems()
           SettingCategory.Notification -> NotificationPreferenceItems()
           SettingCategory.Other -> OtherPreferenceItems()
         }
@@ -171,6 +184,12 @@ private enum class SettingCategory(
   ),
   Cover(R.drawable.ic_album_24dp, R.string.cover, R.string.setting_cover_desc, "cover"),
   Lyric(R.drawable.ic_lyrics_24dp, R.string.lrc, R.string.setting_lyric_desc, "lyric"),
+  Storage(
+    R.drawable.ic_folder_24dp,
+    R.string.storage_permission,
+    R.string.storage_permission_desc,
+    "storage"
+  ),
   Notification(
     R.drawable.ic_notification_sound_24dp,
     R.string.notify,
@@ -289,8 +308,29 @@ private fun LyricPreferenceItems() {
 }
 
 @Composable
+private fun StoragePreferenceItems() {
+  val context = LocalContext.current
+  var granted by remember { mutableStateOf(LyricFileWriter.canWriteDirectly(context)) }
+  val lifecycleOwner = LocalLifecycleOwner.current
+
+  // 从系统目录选择器返回后自动刷新状态
+  LaunchedEffect(lifecycleOwner) {
+    lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+      granted = LyricFileWriter.canWriteDirectly(context)
+    }
+  }
+
+  StoragePermissionLogic(granted)
+
+  ReplaceLyricLogic(granted)
+
+  ExportLyricLogic(granted)
+
+  ExtraMusicFolderLogic(granted)
+}
+
+@Composable
 private fun OtherPreferenceItems() {
-  val mainViewModel = mainViewModel
   val activity = LocalActivity.current
   val nav = LocalNavController.current
 
@@ -302,12 +342,6 @@ private fun OtherPreferenceItems() {
 
   ArrowPreference(R.string.about_info) {
     nav.navigate(RouteAbout)
-  }
-
-  if (BuildConfig.FLAVOR == "normal") {
-    Preference(onClick = {
-      mainViewModel.checkInAppUpdate(true)
-    }, title = stringResource(R.string.check_update))
   }
 
   ClearCacheLogic()

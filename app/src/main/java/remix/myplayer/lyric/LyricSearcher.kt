@@ -43,7 +43,8 @@ class LyricSearcher @Inject constructor(
     return File(baseDir, CACHE_DIRECTORY_NAME)
   }
 
-  private fun getCachedOrNull(song: Song): Pair<List<LyricLine>, Long>? {
+  /** 读取已有缓存（先持久后临时）；导出功能也会用，故不是 private */
+  internal fun getCachedOrNull(song: Song): Pair<List<LyricLine>, Long>? {
     val key = getStorageKey(song)
     listOf(true, false).map { getCacheFile(key, it) }.forEach {
       try {
@@ -80,16 +81,31 @@ class LyricSearcher @Inject constructor(
     Timber.tag(TAG).v("Saving lyrics to cache, song: $song")
     val key = getStorageKey(song)
     lyricPrefs.remove("${LyricPrefs.KEY_OFFSET_PREFIX}${key}")
-    if (!persistent) {
-      getCacheFile(key, true).delete()
-    }
+
+    val target = getCacheFile(key, persistent)
+    // 手动选择是唯一权威结果：同曲的持久/临时缓存只能有一份。
+    //  - 手动（persistent=true）保存时顺手清掉临时缓存，避免持久文件万一丢失后
+    //    又回退到早先自动抓取的旧歌词
+    //  - 自动（persistent=false）保存时清掉持久缓存，用户改回默认顺序即可覆盖手动结果
+    getCacheFile(key, !persistent).delete()
+
+    target.parentFile?.mkdirs()
+    // 先写 .tmp 再改名：写入失败时旧缓存仍在，不会出现“旧文件已删、新文件没写成”
+    val tmp = File(target.parentFile, "${target.name}.tmp")
     try {
-      val cacheFile = getCacheFile(key, persistent)
-      cacheFile.delete()
-      cacheFile.createNewFile()
-      Json.encodeToStream(lyrics, cacheFile.outputStream())
+      tmp.delete()
+      tmp.outputStream().use { Json.encodeToStream(lyrics, it) }
+      if (!tmp.renameTo(target)) {
+        // 少数文件系统不支持覆盖式改名，退回“删旧→改名 / 直写”
+        target.delete()
+        if (!tmp.renameTo(target)) {
+          target.writeBytes(tmp.readBytes())
+        }
+      }
+      tmp.delete()
     } catch (t: Throwable) {
       Timber.tag(TAG).e(t, "Failed to save lyrics to cache")
+      tmp.delete()
     }
   }
 
@@ -135,10 +151,14 @@ class LyricSearcher @Inject constructor(
 
   /**
    * @param specifyProvider 由用户指定的歌词源或 null（默认）
+   * @param clearCacheOnFailure 网络失败时是否清除已有缓存。前台手动/自动加载传 true，
+   *   预载场景传 false：网络抖动导致的预载失败不应删除已有的旧歌词缓存，
+   *   否则切歌时还要再联网重搜一遍，反而增加负载与首屏等待。
    */
   internal suspend fun getLyricsAndOffset(
     song: Song,
-    specifyProvider: ILyricsProvider?
+    specifyProvider: ILyricsProvider?,
+    clearCacheOnFailure: Boolean = true,
   ): Pair<List<LyricLine>, Long> {
     if (song == Song.EMPTY_SONG) {
       return Pair(listOf(), 0)
@@ -165,7 +185,9 @@ class LyricSearcher @Inject constructor(
       }
     }
 
-    clearCache(song)
+    if (clearCacheOnFailure) {
+      clearCache(song)
+    }
     Timber.tag(TAG).i("Failed to get lyrics from any provider, returning empty list")
     return Pair(listOf(), 0)
   }

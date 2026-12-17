@@ -17,18 +17,14 @@ import remix.myplayer.data.model.audio.Album
 import remix.myplayer.data.model.audio.Artist
 import remix.myplayer.data.model.audio.Genre
 import remix.myplayer.data.model.audio.Song
-import remix.myplayer.data.model.lastfm.Image
 import remix.myplayer.data.prefs.CoverPrefs
 import remix.myplayer.data.prefs.SettingPrefs
 import remix.myplayer.data.prefs.SettingPrefs.Companion.DOWNLOAD_COVER_ALWAYS
 import remix.myplayer.data.prefs.SettingPrefs.Companion.DOWNLOAD_COVER_WIFI_ONLY
-import remix.myplayer.data.prefs.SettingPrefs.Companion.DOWNLOAD_LASTFM
-import remix.myplayer.lyric.provider.SearchScorer
 import remix.myplayer.misc.cache.DiskCache
 import remix.myplayer.repo.SongRepository
 import remix.myplayer.repo.usecase.FetchMetaDataUseCase
-import remix.myplayer.request.netease.NetEaseClient
-import remix.myplayer.request.network.LastFMApi
+import remix.myplayer.request.cover.CoverArtSearcher
 import remix.myplayer.util.Constants
 import remix.myplayer.util.SearchKeyUtil
 import remix.myplayer.util.Util
@@ -45,8 +41,7 @@ import javax.inject.Singleton
 @Singleton
 class UriFetcher @Inject constructor(
   @param:ApplicationContext private val context: Context,
-  private val neClient: NetEaseClient,
-  private val lastFMApi: LastFMApi,
+  private val coverArtSearcher: CoverArtSearcher,
   private val settingPrefs: SettingPrefs,
   private val coverPrefs: CoverPrefs,
   private val songRepo: SongRepository,
@@ -124,33 +119,13 @@ class UriFetcher @Inject constructor(
   suspend fun resolveCoverUrl(song: Song, preferredPicUrl: String?): String? = withContext(Dispatchers.IO) {
     if (!preferredPicUrl.isNullOrEmpty()) return@withContext preferredPicUrl
     if (!canDownloadCover()) return@withContext null
+    // 多接口兜底：网易云 EAPI → 网易云 Web → 酷狗，任一命中即返回
     try {
-      val searchKeys = SearchKeyUtil.getSearchKeys(song)
-      for (key in searchKeys.take(CANDIDATE_KEY_NUMBER)) {
-        val candidates = neClient.searchSongList(key.value)
-        val best = candidates
-          .map { ne ->
-            ne to SearchScorer.calculateSongScoreWithKeyKind(
-              targetSong = song,
-              candidateTitle = ne.name,
-              candidateArtist = ne.ar?.joinToString(", ") { it.name ?: "" },
-              candidateAlbum = ne.al?.name,
-              candidateDuration = ne.dt,
-              keyword = key.value,
-              keyKind = key.kind
-            )
-          }
-          .filter { it.second.isValid }
-          .maxByOrNull { it.second.score }
-          ?.first
-        if (best?.al?.picUrl?.isNotEmpty() == true) {
-          return@withContext best.al.picUrl
-        }
-      }
+      coverArtSearcher.searchSong(song)
     } catch (e: Exception) {
       Timber.v(e)
+      null
     }
-    null
   }
 
   /**
@@ -229,64 +204,11 @@ class UriFetcher @Inject constructor(
       // 直接走下面的网络兜底，避免留白。
     }
 
-    // 网络
+    // 网络：多接口兜底（网易云 EAPI → 网易云 Web → 酷狗 → 可选 Last.fm），
+    // 任一平台拿到封面即返回，避免单接口失败导致留空。
     if (canDownloadCover()) {
       try {
-        if (downloadFromLastFM()) {
-          val lastFMAlbum =
-            runBlocking { lastFMApi.searchLastFMAlbum(song.album, song.artist, null) }
-          val lastFMUri = getLargestImageUrl(lastFMAlbum.album?.image)
-          if (!lastFMUri.isNullOrEmpty()) {
-            return lastFMUri.toUri()
-          }
-        } else {
-          val searchKeys = SearchKeyUtil.getSearchKeys(song)
-          var relaxedUrl: String? = null
-          for ((index, key) in searchKeys.withIndex()) {
-            try {
-              val candidates = neClient.searchSongList(key.value)
-              // 仅对首个关键词沿用原严格匹配逻辑（要求与目标歌曲高度吻合）
-              if (index < CANDIDATE_KEY_NUMBER) {
-                val best = candidates
-                  .map { ne ->
-                    ne to SearchScorer.calculateSongScoreWithKeyKind(
-                      targetSong = song,
-                      candidateTitle = ne.name,
-                      candidateArtist = ne.ar?.joinToString(", ") { it.name ?: "" },
-                      candidateAlbum = ne.al?.name,
-                      candidateDuration = ne.dt,
-                      keyword = key.value,
-                      keyKind = key.kind
-                    )
-                  }
-                  .filter { it.second.isValid }
-                  .maxByOrNull { it.second.score }
-                  ?.first
-
-                if (best?.al?.picUrl?.isNotEmpty() == true) {
-                  return best.al.picUrl.toUri()
-                }
-              }
-              // 宽松兜底：默认情况下部分歌曲（标题/歌手信息缺失或匹配度低）
-              // 无法命中严格匹配而留下空白封面。这里不再要求精确匹配，按
-              // 歌曲名/歌手/文件名 随便取第一个带封面的候选，避免留白。
-              if (relaxedUrl == null) {
-                for (ne in candidates) {
-                  val url = ne.al?.picUrl?.takeIf { it.isNotEmpty() }
-                  if (url != null) {
-                    relaxedUrl = url
-                    break
-                  }
-                }
-              }
-            } catch (e: Exception) {
-              Timber.v(e)
-            }
-          }
-          if (relaxedUrl != null) {
-            return relaxedUrl.toUri()
-          }
-        }
+        coverArtSearcher.searchSong(song)?.let { return it.toUri() }
       } catch (e: Exception) {
         Timber.v(e)
       }
@@ -323,37 +245,10 @@ class UriFetcher @Inject constructor(
       }
     }
 
-    // 网络
+    // 网络：多接口兜底
     if (canDownloadCover()) {
       try {
-        if (downloadFromLastFM()) {
-          val lastFMAlbum =
-            runBlocking { lastFMApi.searchLastFMAlbum(album.album, album.artist, null) }
-          val lastFMUri = getLargestImageUrl(lastFMAlbum.album?.image)
-          if (!lastFMUri.isNullOrEmpty()) {
-            return lastFMUri.toUri()
-          }
-        } else {
-          val searchKeys = SearchKeyUtil.getSearchKeys(album)
-          for (key in searchKeys.take(CANDIDATE_KEY_NUMBER)) {
-            val candidates = neClient.searchAlbumList(key.value)
-            val best = candidates
-              .map { ne ->
-                ne to SearchScorer.calculateAlbumScore(
-                  album,
-                  ne.name,
-                  null,
-                )
-              }
-              .filter { it.second.isValid }
-              .maxByOrNull { it.second.score }
-              ?.first
-
-            if (best?.picUrl?.isNotEmpty() == true) {
-              return best.picUrl.toUri()
-            }
-          }
-        }
+        coverArtSearcher.searchAlbum(album)?.let { return it.toUri() }
       } catch (e: Exception) {
         Timber.v(e)
       }
@@ -375,35 +270,10 @@ class UriFetcher @Inject constructor(
       return imageUrl.toUri()
     }
 
-    //网络
+    //网络：多接口兜底
     if (canDownloadCover()) {
       try {
-        if (downloadFromLastFM()) {
-          val lastFMArtist = runBlocking { lastFMApi.searchLastFMArtist(artist.artist, null) }
-          val lastFMUri = getLargestImageUrl(lastFMArtist.artist?.image)
-          if (!lastFMUri.isNullOrEmpty()) {
-            return lastFMUri.toUri()
-          }
-        } else {
-          val searchKeys = SearchKeyUtil.getSearchKeys(artist)
-          for (key in searchKeys.take(CANDIDATE_KEY_NUMBER)) {
-            val candidates = neClient.searchArtistList(key.value)
-            val best = candidates
-              .map { ne ->
-                ne to SearchScorer.calculateArtistScore(
-                  artist,
-                  ne.name,
-                )
-              }
-              .filter { it.second.isValid }
-              .maxByOrNull { it.second.score }
-              ?.first
-
-            if (best?.picUrl?.isNotEmpty() == true) {
-              return best.picUrl.toUri()
-            }
-          }
-        }
+        coverArtSearcher.searchArtist(artist)?.let { return it.toUri() }
       } catch (e: Exception) {
         Timber.v(e)
       }
@@ -447,8 +317,6 @@ class UriFetcher @Inject constructor(
   }
 
   private fun ignoreMediaStore() = settingPrefs.ignoreMediaStore
-
-  private fun downloadFromLastFM() = settingPrefs.downloadSource == DOWNLOAD_LASTFM
 
   private fun canDownloadCover(): Boolean {
     return when (settingPrefs.autoDownloadCover) {
@@ -503,63 +371,7 @@ class UriFetcher @Inject constructor(
     return null
   }
 
-  private fun getSearchKey(model: Any): String? {
-    return SearchKeyUtil.getSearchKeys(model).firstOrNull()?.value
-  }
-
-  private enum class ImageSize {
-    SMALL, MEDIUM, LARGE, EXTRALARGE, MEGA, UNKNOWN
-  }
-
-  private fun getLargestImageUrl(images: List<Image>?): String? {
-    if (images.isNullOrEmpty()) {
-      return null
-    }
-    val imageUrls = HashMap<ImageSize, String?>()
-    for (image in images) {
-      var size: ImageSize? = null
-      val attribute = image.size
-      if (attribute == null) {
-        size = ImageSize.UNKNOWN
-      } else {
-        try {
-          size = ImageSize.valueOf(attribute.uppercase())
-        } catch (_: IllegalArgumentException) {
-          // if they suddenly again introduce a new image size
-        }
-      }
-      if (size != null) {
-        imageUrls.put(size, image.text)
-      }
-    }
-    return getLargestImageUrl(imageUrls)
-  }
-
-  private fun getLargestImageUrl(imageUrls: Map<ImageSize, String?>): String? {
-    if (imageUrls.containsKey(ImageSize.MEGA)) {
-      return imageUrls[ImageSize.MEGA]
-    }
-    if (imageUrls.containsKey(ImageSize.EXTRALARGE)) {
-      return imageUrls[ImageSize.EXTRALARGE]
-    }
-    if (imageUrls.containsKey(ImageSize.LARGE)) {
-      return imageUrls[ImageSize.LARGE]
-    }
-    if (imageUrls.containsKey(ImageSize.MEDIUM)) {
-      return imageUrls[ImageSize.MEDIUM]
-    }
-    if (imageUrls.containsKey(ImageSize.SMALL)) {
-      return imageUrls[ImageSize.SMALL]
-    }
-    if (imageUrls.containsKey(ImageSize.UNKNOWN)) {
-      return imageUrls[ImageSize.UNKNOWN]
-    }
-    return null
-  }
-
   companion object {
-    private const val CANDIDATE_KEY_NUMBER = 1
-
     const val PREFIX_EMBEDDED = "embedded://"
 
     const val SCHEME_EMBEDDED = "embedded"

@@ -6,6 +6,7 @@ import android.provider.Settings
 import android.util.Base64
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -281,30 +282,111 @@ class NetEaseClient @Inject constructor(
    * 搜索歌曲
    */
   fun searchSongList(keyword: String): List<NetEaseSong> {
-    val params = JSONObject().apply {
-      put("limit", "20")
-      put("offset", "0")
-      put("keyword", keyword)
-      put("scene", "NORMAL")
-      put("needCorrect", "true")
-    }
-    val obj = eapiRequest("/eapi/search/song/list/page", params)
-    val data = obj.optJSONObject("data") ?: return emptyList()
-    val resources = data.optJSONArray("resources") ?: JSONArray()
-    if (resources.length() == 0) return emptyList()
-    val result = mutableListOf<NetEaseSong>()
-    for (i in 0 until resources.length()) {
-      val baseInfo = resources.optJSONObject(i)?.optJSONObject("baseInfo")
-      val simple = baseInfo?.optJSONObject("simpleSongData")
-      if (simple != null) {
-        try {
-          result.add(json.decodeFromString<NetEaseSong>(simple.toString()))
-        } catch (e: Exception) {
-          Timber.w("searchSongList: $e")
+    // EAPI 主源：匿名登录偶发 code 400，失败时回落到 Web 搜索接口。
+    val eapiResult = try {
+      val params = JSONObject().apply {
+        put("limit", "20")
+        put("offset", "0")
+        put("keyword", keyword)
+        put("scene", "NORMAL")
+        put("needCorrect", "true")
+      }
+      val obj = eapiRequest("/eapi/search/song/list/page", params)
+      val data = obj.optJSONObject("data") ?: JSONObject()
+      val resources = data.optJSONArray("resources") ?: JSONArray()
+      val result = mutableListOf<NetEaseSong>()
+      for (i in 0 until resources.length()) {
+        val baseInfo = resources.optJSONObject(i)?.optJSONObject("baseInfo")
+        val simple = baseInfo?.optJSONObject("simpleSongData")
+        if (simple != null) {
+          try {
+            result.add(json.decodeFromString<NetEaseSong>(simple.toString()))
+          } catch (e: Exception) {
+            Timber.w("searchSongList: $e")
+          }
         }
       }
+      result
+    } catch (e: Exception) {
+      Timber.v(e, "NetEase EAPI search failed, falling back to Web")
+      emptyList()
     }
-    return result
+    if (eapiResult.isNotEmpty()) return eapiResult
+    return searchSongListViaWeb(keyword)
+  }
+
+  /**
+   * Web 搜索兜底：music.163.com/api/search/get/web（无需加密/登录）。
+   * 把返回结构映射成 [NetEaseSong]，其中 album.picUrl 为空时用 picId 本地拼出直链。
+   */
+  private fun searchSongListViaWeb(keyword: String): List<NetEaseSong> {
+    return try {
+      val url = "https://music.163.com/api/search/get/web".toHttpUrl().newBuilder()
+        .addQueryParameter("s", keyword)
+        .addQueryParameter("type", "1")
+        .addQueryParameter("offset", "0")
+        .addQueryParameter("limit", "20")
+        .build()
+      val req = Request.Builder()
+        .url(url)
+        .header("User-Agent", WEB_USER_AGENT)
+        .header("Referer", "https://music.163.com/")
+        .build()
+      okHttpClient.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) return emptyList()
+        val obj = JSONObject(resp.body?.string() ?: "{}")
+        if (obj.optInt("code") != 200) return emptyList()
+        val songs = obj.optJSONObject("result")?.optJSONArray("songs") ?: return emptyList()
+        val result = mutableListOf<NetEaseSong>()
+        for (i in 0 until songs.length()) {
+          val song = songs.optJSONObject(i) ?: continue
+          val albumObj = song.optJSONObject("album") ?: JSONObject()
+          val picUrl = albumObj.optString("picUrl").takeIf { it.isNotEmpty() }
+            ?: picIdToCoverUrl(albumObj.optLong("picId"))
+          val al = NetEaseSong.AL(
+            id = albumObj.optLong("id"),
+            name = albumObj.optString("name").takeIf { it.isNotEmpty() },
+            picUrl = picUrl
+          )
+          val artistsArr = song.optJSONArray("artists")
+          val artists = (0 until (artistsArr?.length() ?: 0)).mapNotNull { idx ->
+            val name = artistsArr?.optJSONObject(idx)?.optString("name") ?: return@mapNotNull null
+            NetEaseSong.AR(id = artistsArr.optJSONObject(idx)?.optLong("id") ?: 0, name = name)
+          }
+          result.add(
+            NetEaseSong(
+              id = song.optLong("id"),
+              name = song.optString("name").takeIf { it.isNotEmpty() },
+              ar = artists,
+              al = al,
+              dt = song.optLong("duration")
+            )
+          )
+        }
+        result
+      }
+    } catch (e: Exception) {
+      Timber.v(e, "NetEase Web search failed")
+      emptyList()
+    }
+  }
+
+  /** picId 拼封面直链，算法与网易云官方一致。 */
+  private fun picIdToCoverUrl(picId: Long): String? {
+    if (picId <= 0) return null
+    try {
+      val s = picId.toString()
+      val bytes = ByteArray(s.length) { i ->
+        (s[i].code xor WEB_XOR_KEY[i % WEB_XOR_KEY.length].code).toByte()
+      }
+      val md5 = MessageDigest.getInstance("MD5").digest(bytes)
+      val enc = Base64.encodeToString(md5, Base64.NO_WRAP)
+        .replace('/', '_').replace('+', '-')
+      return "https://p1.music.126.net/$enc/$picId.jpg"
+    } catch (e: Exception) {
+      Timber.v(e, "picIdToCoverUrl failed")
+      return null
+    }
   }
 
   /**
@@ -362,24 +444,66 @@ class NetEaseClient @Inject constructor(
    * - 否则返回普通歌词(lrc)与其普通翻译(tlyric)
    */
   fun getLyrics(song: NetEaseSong): Pair<String?, String?> {
-    val params = JSONObject().apply {
-      put("id", song.id)
-      put("lv", "-1")
-      put("tv", "-1")
-      put("rv", "-1")
-      put("yv", "-1")
+    // EAPI 主源：失败（如匿名登录 400）时回落 Web 歌词接口。
+    val obj = try {
+      val params = JSONObject().apply {
+        put("id", song.id)
+        put("lv", "-1")
+        put("tv", "-1")
+        put("rv", "-1")
+        put("yv", "-1")
+      }
+      eapiRequest("/eapi/song/lyric/v1", params)
+    } catch (e: Exception) {
+      Timber.v(e, "NetEase EAPI lyric failed, falling back to Web")
+      null
     }
-    val obj = eapiRequest("/eapi/song/lyric/v1", params)
 
-    val yrc = obj.optJSONObject("yrc")?.optString("lyric")
-    if (!yrc.isNullOrBlank()) {
-      return Pair(yrcToEnhancedLrc(yrc), obj.optJSONObject("ytlrc")?.optString("lyric"))
+    if (obj != null) {
+      val yrc = obj.optJSONObject("yrc")?.optString("lyric")
+      if (!yrc.isNullOrBlank()) {
+        return Pair(yrcToEnhancedLrc(yrc), obj.optJSONObject("ytlrc")?.optString("lyric"))
+      }
+      val lrc = obj.optJSONObject("lrc")?.optString("lyric")
+      val tlyric = obj.optJSONObject("tlyric")?.optString("lyric")
+      if (!lrc.isNullOrBlank()) return Pair(lrc, tlyric)
     }
 
-    // 没有增强歌词，使用普通歌词与其翻译
-    return Pair(
-      obj.optJSONObject("lrc")?.optString("lyric"),
-      obj.optJSONObject("tlyric")?.optString("lyric")
-    )
+    return getLyricsViaWeb(song.id)
+  }
+
+  /** Web 歌词兜底：music.163.com/api/song/lyric（无需加密/登录），返回逐行 LRC 与翻译。 */
+  private fun getLyricsViaWeb(songId: Long): Pair<String?, String?> {
+    return try {
+      val url = "https://music.163.com/api/song/lyric".toHttpUrl().newBuilder()
+        .addQueryParameter("id", songId.toString())
+        .addQueryParameter("lv", "-1")
+        .addQueryParameter("kv", "-1")
+        .addQueryParameter("tv", "-1")
+        .build()
+      val req = Request.Builder()
+        .url(url)
+        .header("User-Agent", WEB_USER_AGENT)
+        .header("Referer", "https://music.163.com/")
+        .build()
+      okHttpClient.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) return Pair(null, null)
+        val obj = JSONObject(resp.body?.string() ?: "{}")
+        if (obj.optInt("code") != 200) return Pair(null, null)
+        val lrc = obj.optJSONObject("lrc")?.optString("lyric")?.takeIf { it.isNotEmpty() }
+        val tlyric = obj.optJSONObject("tlyric")?.optString("lyric")?.takeIf { it.isNotEmpty() }
+        Pair(lrc, tlyric)
+      }
+    } catch (e: Exception) {
+      Timber.v(e, "NetEase Web lyric failed")
+      Pair(null, null)
+    }
+  }
+
+  companion object {
+    private const val WEB_USER_AGENT =
+      "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+          "Chrome/120.0.0.0 Safari/537.36"
+    private const val WEB_XOR_KEY = "3go8&$8*3*3h0k(2)2"
   }
 }

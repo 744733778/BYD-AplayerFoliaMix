@@ -10,6 +10,7 @@ data class CommonSettings(
   val scanSize: Int,
   val lockScreen: Int,
   val manualScanFolder: String,
+  val extraMusicFolders: Set<String>,
   val blacklist: Set<String>,
   val deleteIds: Set<String>,
   val language: Int,

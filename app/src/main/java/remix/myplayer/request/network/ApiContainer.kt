@@ -1,34 +1,10 @@
 package remix.myplayer.request.network
 
-import okhttp3.ResponseBody
 import remix.myplayer.BuildConfig
-import remix.myplayer.data.model.github.Release
 import remix.myplayer.data.model.lastfm.LastFmAlbum
 import remix.myplayer.data.model.lastfm.LastFmArtist
-import retrofit2.Response
 import retrofit2.http.GET
-import retrofit2.http.Path
 import retrofit2.http.Query
-import retrofit2.http.Streaming
-import retrofit2.http.Url
-
-interface GithubApi {
-
-  @GET("repos/{owner}/{repo}/releases/latest")
-  suspend fun fetchLatestRelease(
-    @Path("owner") owner: String?,
-    @Path("repo") repo: String?
-  ): Release
-
-  @Streaming
-  @GET
-  suspend fun downloadFile(@Url fileUrl: String): Response<ResponseBody>
-
-  companion object {
-
-    const val BASE_URL = "https://api.github.com/"
-  }
-}
 
 interface LastFMApi {
   @GET("$BASE_QUERY_PARAMETERS&method=album.getinfo")

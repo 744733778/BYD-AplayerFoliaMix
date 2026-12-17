@@ -3,6 +3,9 @@ package remix.myplayer.service.playback
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.Process
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -67,7 +70,12 @@ object LoudnessAnalyzer {
       if (!file.exists() || !file.canRead()) return@withContext null
       val extractor = MediaExtractor()
       var codec: MediaCodec? = null
+      // 响度分析是纯后台计算（解码 + 逐帧浮点滤波），在高负载/低核心数设备（如车机）上
+      // 若与正在播放的音频解码同优先级，会抢占 CPU 导致播放卡顿。降低到后台优先级，
+      // 让系统调度时优先保障播放线程；离开时务必恢复到原优先级（IO 线程池会被复用）。
+      val priorPriority = Process.getThreadPriority(Process.myTid())
       try {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
         extractor.setDataSource(file.absolutePath)
         var trackIndex = -1
         for (i in 0 until extractor.trackCount) {
@@ -108,6 +116,9 @@ object LoudnessAnalyzer {
         val info = MediaCodec.BufferInfo()
 
         while (!outputDone) {
+          // 关键：切歌/取消时立即中止解码，不再把整首歌跑完。
+          // 否则被取消的旧任务会和当前播放/新曲预载叠加，持续抢占解码器与 CPU。
+          ensureActive()
           if (!inputDone) {
             val inIdx = decoder.dequeueInputBuffer(TIMEOUT_US)
             if (inIdx >= 0) {
@@ -192,12 +203,16 @@ object LoudnessAnalyzer {
           sampleRate = sampleRate,
           durationMs = durationMs,
         )
+      } catch (e: CancellationException) {
+        // 取消必须向上传播，让上层协程感知到任务的终止，而不是当成普通失败吞掉
+        throw e
       } catch (e: Exception) {
         Timber.w(e, "LoudnessAnalyzer failed for ${file.absolutePath}")
         null
       } finally {
         runCatching { extractor.release() }
         runCatching { codec?.release() }
+        runCatching { Process.setThreadPriority(priorPriority) }
       }
     }
 
